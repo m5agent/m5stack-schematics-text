@@ -4,6 +4,7 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,41 @@ def render_pdf(pdf_path: Path, output_dir: Path, dpi: int) -> list[Path]:
     return rendered
 
 
+def _archive(store: Path, data: bytes) -> None:
+    """Immutable by digest. Never replace a damaged cache entry."""
+    digest = sha256_bytes(data)
+    target = store / digest
+    if target.exists():
+        if target.is_symlink() or sha256_file(target) != digest:
+            raise ValueError(f"Corrupt object in drawing store: {digest}")
+        return
+    write_bytes_if_changed(target, data)
+
+
+def _existing(product, previous, url, product_dir, store, max_bytes):
+    if not previous or (
+        previous.get("schema_version") != 1
+        or previous.get("product_id") != product["product_id"]
+        or previous.get("product_input_sha256") != product["input_sha256"]
+        or previous.get("assets_sha256") != sha256_bytes(canonical_json_bytes(previous.get("assets")))
+    ):
+        return None
+    for entry in previous["assets"]:
+        digest = entry["sha256"]
+        if entry["source_url"] != url or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        path = PROJECT_ROOT / entry["source_path"]
+        candidates = [path] if path.resolve().parent == product_dir.resolve() else []
+        if store is not None:
+            candidates.append(store / digest)
+        for source in candidates:
+            if source.is_file() and not source.is_symlink() and source.stat().st_size <= max_bytes:
+                data = source.read_bytes()
+                if sha256_bytes(data) == digest:
+                    return data, entry["content_type"]
+    return None
+
+
 def fetch_product(
     product: dict[str, Any],
     *,
@@ -160,18 +196,35 @@ def fetch_product(
     timeout: int,
     max_bytes: int,
     dpi: int,
+    object_store: Path | None = None,
+    reuse_verified: bool = False,
+    offline: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     product_dir = assets_root / product["product_id"]
     product_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = product_dir / "asset_manifest.json"
     previous = load_json(metadata_path) if metadata_path.exists() else None
+    if object_store is not None:
+        # Preserve superseded originals *before* an ordinal can be reused by a new URL.
+        for original in sorted(product_dir.glob("source_*.*")):
+            if original.is_file() and not original.is_symlink() and original.suffix in SUPPORTED_EXTENSIONS:
+                _archive(object_store, original.read_bytes())
     assets: list[dict[str, Any]] = []
     content_changed = False
 
     for schematic in product["schematics"]:
         url = schematic["url"]
-        print(f"[FETCH] {product['product_name']}: {safe_log_url(url)}")
-        data, content_type = download_bytes(session, url, timeout, max_bytes)
+        saved = None
+        if reuse_verified or offline:
+            saved = _existing(product, previous, url, product_dir, object_store, max_bytes)
+        if saved:
+            print(f"[REUSE] {product['product_name']}: {safe_log_url(url)}")
+            data, content_type = saved
+        elif offline:
+            raise ValueError(f"No verified local drawing: {safe_log_url(url)}")
+        else:
+            print(f"[FETCH] {product['product_name']}: {safe_log_url(url)}")
+            data, content_type = download_bytes(session, url, timeout, max_bytes)
         declared_extension = choose_extension(url, content_type)
         extension = detect_extension(data)
         if extension != declared_extension:
@@ -181,6 +234,8 @@ def fetch_product(
         ordinal = schematic["ordinal"] + 1
         source_file = product_dir / f"source_{ordinal:03d}{extension}"
         digest = sha256_bytes(data)
+        if object_store is not None:
+            _archive(object_store, data)
         if write_bytes_if_changed(source_file, data):
             content_changed = True
 
@@ -257,6 +312,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--max-bytes", type=int, default=50 * 1024 * 1024)
     parser.add_argument("--pdf-dpi", type=int, default=180)
+    parser.add_argument("--object-store", type=Path, help="Preserve both old and new originals by SHA-256")
+    parser.add_argument("--reuse-verified", action="store_true", help="Prefer local objects pinned in this input manifest")
+    parser.add_argument("--offline", action="store_true", help="Fail on a cache miss, never download")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
@@ -280,6 +338,9 @@ def main() -> int:
                 timeout=args.timeout,
                 max_bytes=args.max_bytes,
                 dpi=args.pdf_dpi,
+                object_store=args.object_store,
+                reuse_verified=args.reuse_verified,
+                offline=args.offline,
             )
             print(f"[{'UPDATED' if changed else 'UNCHANGED'}] {product['product_name']}")
         except Exception as exc:

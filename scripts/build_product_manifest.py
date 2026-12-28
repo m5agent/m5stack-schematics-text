@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import unquote, urlsplit
 
 try:
     from .pipeline_common import (
@@ -61,7 +62,12 @@ def extract_sku(content: str) -> str | None:
     return match.group(1) if match else None
 
 
-def extract_schematic_urls(content: str) -> list[dict[str, Any]]:
+def is_author_avatar(url: str) -> bool:
+    filename = unquote(urlsplit(url).path).rsplit("/", 1)[-1]
+    return bool(re.fullmatch(r"@[A-Za-z0-9_-]+\.(?:webp|png|jpe?g|gif)", filename, re.IGNORECASE))
+
+
+def extract_schematic_urls(content: str, *, include_alternates: bool = False) -> list[dict[str, Any]]:
     section_match = re.search(
         r"^##[ \t]+原理图[^\r\n]*\r?\n(.*?)(?=^##[ \t]+|\Z)",
         content,
@@ -78,7 +84,8 @@ def extract_schematic_urls(content: str) -> list[dict[str, Any]]:
     image_urls: list[str] = []
     for pattern in image_patterns:
         image_urls.extend(re.findall(pattern, section, flags=re.IGNORECASE))
-    if image_urls:
+    image_urls = [url for url in image_urls if not is_author_avatar(url)]
+    if image_urls and not include_alternates:
         urls = list(dict.fromkeys(image_urls))
         return [{"ordinal": index, "kind": "image", "url": url} for index, url in enumerate(urls)]
 
@@ -87,8 +94,53 @@ def extract_schematic_urls(content: str) -> list[dict[str, Any]]:
         section,
         flags=re.IGNORECASE,
     )
-    urls = list(dict.fromkeys(pdf_urls))
-    return [{"ordinal": index, "kind": "pdf", "url": url} for index, url in enumerate(urls)]
+    if include_alternates:
+        pdf_urls.extend(re.findall(
+            r'<a\b[^>]*\bhref\s*=\s*["\'](https?://[^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+            section, flags=re.IGNORECASE,
+        ))
+        urls = sorted(dict.fromkeys(image_urls + pdf_urls), key=section.index)
+    else:
+        urls = list(dict.fromkeys(pdf_urls))
+    return [
+        {"ordinal": index, "kind": "image" if url in image_urls else "pdf", "url": url}
+        for index, url in enumerate(urls)
+    ]
+
+
+def build_inventory(source_root: Path, *, source_rev: str | None = None) -> dict[str, Any]:
+    """Independent inventory. Version tokens and product SKUs are discovery hints, not assignments."""
+    products = []
+    for path in iter_source_files(source_root):
+        raw = path.read_bytes()
+        content = raw.decode("utf-8")
+        candidates = extract_schematic_urls(content, include_alternates=True)
+        if not candidates:
+            continue
+        legacy = {row["url"] for row in extract_schematic_urls(content)}
+        relative = path.relative_to(source_root).as_posix()
+        name = extract_product_name(content)
+        if name == "Unknown":
+            name = path.stem
+        skus = []
+        header = re.split(r"^##[ \t]", content, maxsplit=1, flags=re.MULTILINE)[0]
+        for text in re.findall(r"\bSKU\s*[:：]\s*([A-Za-z0-9._/-]+(?:\s*[,，、/]\s*[A-Za-z0-9._-]+)*)",
+                               header, re.IGNORECASE):
+            skus.extend(re.findall(r"[A-Za-z0-9._-]+", text))
+        for item in candidates:
+            url = item["url"]
+            filename = unquote(urlsplit(url).path).rsplit("/", 1)[-1]
+            token = re.search(r"(?:^|[_ .-])(v\d+(?:\.\d+)*[a-z]?)(?=[_ .-]|$)", filename, re.IGNORECASE)
+            label = re.search(r"\[([^\]\r\n]+)\]\(" + re.escape(url) + r"\)", content)
+            item.update(legacy_selected=url in legacy, label=label[1] if label else None,
+                        version_hint=token[1] if token else None)
+        products.append({"product_id": stable_product_id(name, relative), "product_name": name,
+                         "source_path": relative, "source_sha256": sha256_bytes(raw),
+                         "sku_candidates": list(dict.fromkeys(skus)), "candidates": candidates})
+    kinds = Counter(a["kind"] for p in products for a in p["candidates"])
+    mixed = sum(len({a["kind"] for a in p["candidates"]}) > 1 for p in products)
+    return {"schema_version": 1, "source_rev": source_rev, "products": products,
+            "summary": {"products": len(products), "mixed": mixed, **kinds}}
 
 
 def iter_source_files(source_root: Path) -> Iterable[Path]:
@@ -205,12 +257,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--csv", type=Path, default=PROJECT_ROOT / "schematic_products.csv")
     parser.add_argument("--xlsx", type=Path, default=PROJECT_ROOT / "schematic_products.xlsx")
     parser.add_argument("--no-legacy-exports", action="store_true")
+    parser.add_argument("--inventory", type=Path, help="Additional private manifest of all image/PDF candidates")
+    parser.add_argument("--source-rev", help="Revision of the read-only product snapshot")
+    parser.add_argument("--inventory-only", action="store_true", help="Never write the legacy manifest or exports")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.inventory_only and not (args.inventory or args.dry_run):
+        raise SystemExit("--inventory-only requires --inventory or --dry-run")
+    if args.inventory or args.inventory_only:
+        inventory = build_inventory(args.source_root, source_rev=args.source_rev)
+        print(json.dumps(inventory["summary"], ensure_ascii=False, indent=2))
+        if not args.dry_run:
+            path = args.inventory.resolve()
+            if (path.is_relative_to(args.source_root.resolve()) or path in {
+                p.resolve() for p in (args.manifest, args.csv, args.xlsx)
+            }):
+                raise SystemExit("Inventory must be separate from inputs, manifest and legacy exports")
+            write_json_if_changed(path, inventory)
+        if args.inventory_only:
+            return 0
     manifest = build_manifest(args.source_root)
     summary = manifest["summary"]
     print(json.dumps(summary, ensure_ascii=False, indent=2))

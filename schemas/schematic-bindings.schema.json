@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Product-scoped offline schematic bindings",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "properties": {
+      "source_path": {"type": "string", "minLength": 1},
+      "source_sha256": {"$ref": "#/$defs/digest"},
+      "source_rev": {"type": "string", "minLength": 1},
+      "skus": {"$ref": "#/$defs/skus"},
+      "hardware_version": {"type": ["string", "null"]},
+      "protocols": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+      "assets": {
+        "type": "object",
+        "propertyNames": {"$ref": "#/$defs/digest"},
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "role": {"type": ["string", "null"]},
+            "version": {"type": ["string", "null"]},
+            "source_url": {"type": "string", "minLength": 1},
+            "skus": {"$ref": "#/$defs/skus"},
+            "pages": {"type": "array", "minItems": 1, "uniqueItems": true,
+                      "items": {"type": "integer", "minimum": 1}}
+          }
+        }
+      },
+      "approved": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+      "review_rev": {"type": "string", "minLength": 1},
+      "hold": {
+        "type": "array",
+        "items": {
+          "type": "object", "required": ["product", "ref", "old", "new", "sha256", "page", "region", "note"],
+          "properties": {
+            "product": {"type": "string", "minLength": 1},
+            "ref": {"type": "string", "minLength": 1},
+            "old": {"type": "string", "minLength": 1},
+            "new": {"type": "string", "minLength": 1},
+            "note": {"type": "string", "minLength": 1},
+            "sha256": {"$ref": "#/$defs/digest"},
+            "page": {"type": "integer", "minimum": 1},
+            "region": {"type": "array", "minItems": 4, "maxItems": 4,
+                       "items": {"type": "number", "minimum": 0, "maximum": 1}}
+          }
+        }
+      },
+      "regions": {
+        "type": "array",
+        "items": {
+          "type": "object", "required": ["id", "sha256", "page", "region"],
+          "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "sha256": {"$ref": "#/$defs/digest"},
+            "page": {"type": "integer", "minimum": 1},
+            "region": {"type": "array", "minItems": 4, "maxItems": 4,
+                       "items": {"type": "number", "minimum": 0, "maximum": 1}}
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "skus": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+  }
+}

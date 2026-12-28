@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.pipeline_common import sha256_file
+from scripts.pipeline_common import canonical_json_bytes, sha256_bytes, sha256_file
 from scripts.publish_descriptions import publish_one
 from scripts.render_description import render_markdown
 from scripts.validate_description import validate_description_data
@@ -32,7 +32,6 @@ def fixture_data() -> tuple[dict, dict, dict]:
         "product_id": product["product_id"],
         "product_name": product["product_name"],
         "product_input_sha256": input_digest,
-        "assets_sha256": "d" * 64,
         "fetched_at": "2026-07-17T00:00:00+00:00",
         "assets": [
             {
@@ -53,6 +52,7 @@ def fixture_data() -> tuple[dict, dict, dict]:
             }
         ],
     }
+    asset_manifest["assets_sha256"] = sha256_bytes(canonical_json_bytes(asset_manifest["assets"]))
     evidence = [{"asset_sha256": digest, "page": 1, "locator": "U1 and NET_A"}]
     data = {
         "schema_version": 1,
@@ -108,6 +108,20 @@ class DescriptionPipelineTests(unittest.TestCase):
         self.assertIn("https://example.test/demo.webp", markdown)
         self.assertIn("`" + "a" * 64 + "`", markdown)
         self.assertIn("源文档 SHA-256", markdown)
+
+    def test_unconfirmed_parameters_stay_in_review(self) -> None:
+        _, _, data = fixture_data()
+        row = dict(data["facts"][0], id="address.demo", confidence="uncertain",
+                   subject="Address", statement="Address requires review.",
+                   attributes={"address": "0x7F"})
+        data["facts"].append(row)
+        main, review = render_markdown(data).split("## 待确认事项")
+        self.assertIn("part_number=ABC123", main.split("## 参数与信号索引")[1])
+        self.assertNotIn("0x7F", main)
+        self.assertIn("待核参数（address.demo，不可作确定规格）", review)
+        self.assertIn("address=0x7F", review)
+        data["facts"] = [row]
+        self.assertNotIn("## 参数与信号索引", render_markdown(data))
 
     def test_confirmed_fact_rejects_speculative_language(self) -> None:
         product, asset_manifest, data = fixture_data()

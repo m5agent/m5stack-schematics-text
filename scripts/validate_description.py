@@ -10,21 +10,34 @@ from typing import Any
 import jsonschema
 
 try:
-    from .pipeline_common import PROJECT_ROOT, find_product, load_json, load_manifest, write_json_if_changed
+    from .pipeline_common import (
+        PROJECT_ROOT,
+        canonical_json_bytes,
+        find_product,
+        load_json,
+        load_manifest,
+        sha256_bytes,
+        write_json_if_changed,
+    )
+    from .semantic_checks import HOLD, findings
 except ImportError:
-    from pipeline_common import PROJECT_ROOT, find_product, load_json, load_manifest, write_json_if_changed  # type: ignore
+    from pipeline_common import (  # type: ignore
+        PROJECT_ROOT,
+        canonical_json_bytes,
+        find_product,
+        load_json,
+        load_manifest,
+        sha256_bytes,
+        write_json_if_changed,
+    )
+    from semantic_checks import HOLD, findings
 
 
 SPECULATIVE_MARKERS = ("可能", "通常", "一般", "大概", "推测", "疑似", "typically", "probably", "likely")
 
 
-def validate_description_data(
-    data: dict[str, Any],
-    *,
-    schema: dict[str, Any],
-    product: dict[str, Any],
-    asset_manifest: dict[str, Any],
-) -> list[str]:
+def validate_native(data: dict, schema: dict) -> list[str]:
+    """Structural checks for a standalone native file. Does not attest to an external manifest."""
     errors: list[str] = []
     validator = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
     for error in sorted(validator.iter_errors(data), key=lambda item: list(item.path)):
@@ -33,28 +46,11 @@ def validate_description_data(
     if errors:
         return errors
 
-    expected_product = {
-        key: product[key]
-        for key in ("product_id", "product_name", "sku", "source_path", "source_sha256", "input_sha256")
-    }
-    if data["product"] != expected_product:
-        errors.append("product metadata does not match product_manifest.json")
+    asset_pages = {asset["sha256"]: set(asset["pages"]) for asset in data["schematic_assets"]}
 
-    expected_assets = [
-        {
-            "sha256": asset["sha256"],
-            "source_url": asset["source_url"],
-            "pages": [page["page"] for page in asset["pages"]],
-        }
-        for asset in asset_manifest["assets"]
-    ]
-    if data["schematic_assets"] != expected_assets:
-        errors.append("schematic_assets do not match asset_manifest.json")
-
-    asset_pages = {
-        asset["sha256"]: {page["page"] for page in asset["pages"]}
-        for asset in asset_manifest["assets"]
-    }
+    for asset in data["schematic_assets"]:
+        if asset["pages"] != sorted(set(asset["pages"])):
+            errors.append(f"asset:{asset['sha256']}: non-canonical page list")
 
     def check_evidence(evidence: list[dict[str, Any]], owner: str) -> None:
         for item in evidence:
@@ -78,7 +74,9 @@ def validate_description_data(
             lowered = fact["statement"].casefold()
             markers = [marker for marker in SPECULATIVE_MARKERS if marker.casefold() in lowered]
             if markers:
-                errors.append(f"fact:{fact_id}: confirmed statement contains speculative marker {markers[0]!r}")
+                errors.append(
+                    f"fact:{fact_id}: confirmed statement contains speculative marker {markers[0]!r}"
+                )
         else:
             uncertain_ids.add(fact_id)
 
@@ -95,6 +93,68 @@ def validate_description_data(
         check_evidence(item["evidence"], f"needs_review:{item['id']}")
     for fact_id in sorted(uncertain_ids - reviewed_fact_ids):
         errors.append(f"uncertain fact lacks needs_review entry: {fact_id}")
+    return errors
+
+
+def validate_description_data(
+    data: dict[str, Any],
+    *,
+    schema: dict[str, Any],
+    product: dict[str, Any],
+    asset_manifest: dict[str, Any],
+) -> list[str]:
+    errors = validate_native(data, schema)
+    if errors:
+        return errors
+    expected_product = {
+        key: product[key]
+        for key in ("product_id", "product_name", "sku", "source_path", "source_sha256", "input_sha256")
+    }
+    if data["product"] != expected_product:
+        errors.append("product metadata does not match product_manifest.json")
+
+    for field, expected in (
+        ("schema_version", 1),
+        ("product_id", product["product_id"]),
+        ("product_name", product["product_name"]),
+        ("product_input_sha256", product["input_sha256"]),
+    ):
+        if asset_manifest.get(field) != expected:
+            errors.append(f"asset_manifest.json: wrong {field}")
+    assets = asset_manifest.get("assets")
+    if not isinstance(assets, list) or not assets:
+        return errors + ["asset_manifest.json: assets missing"]
+    if asset_manifest.get("assets_sha256") != sha256_bytes(canonical_json_bytes(assets)):
+        errors.append("asset_manifest.json: assets_sha256 mismatch")
+    if "schematics" in product:
+        resources = [(s["ordinal"], s["kind"], s["url"]) for s in product["schematics"]]
+        if resources != [(a.get("ordinal"), a.get("kind"), a.get("source_url")) for a in assets]:
+            errors.append("asset_manifest.json: sources differ from product_manifest.json")
+    for asset in assets:
+        pages = asset.get("pages")
+        if not pages or [p.get("page") for p in pages] != list(range(1, len(pages) + 1)):
+            return errors + ["asset_manifest.json: invalid page sequence"]
+        if any(not re.fullmatch(r"[a-f0-9]{64}", str(p.get("sha256", ""))) for p in pages):
+            errors.append("asset_manifest.json: invalid page SHA-256")
+        if asset.get("source_path", "").lower().endswith((".gif", ".png", ".jpg", ".webp", ".jpeg")) and (
+            len(pages) != 1 or pages[0].get("sha256") != asset.get("sha256")
+        ):
+            errors.append("asset_manifest.json: source image and page disagree")
+
+    expected_assets = [
+        {
+            "sha256": asset["sha256"],
+            "source_url": asset["source_url"],
+            "pages": [page["page"] for page in asset["pages"]],
+        }
+        for asset in asset_manifest["assets"]
+    ]
+    if data["schematic_assets"] != expected_assets:
+        errors.append("schematic_assets do not match asset_manifest.json")
+
+    for owner, reasons in findings(data).items():
+        for reason in sorted(HOLD.intersection(reasons)):
+            errors.append(f"{owner}: {reason}")
     return errors
 
 
@@ -125,7 +185,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("facts", type=Path)
     parser.add_argument("--manifest", type=Path, default=PROJECT_ROOT / "state" / "product_manifest.json")
     parser.add_argument("--assets-root", type=Path, default=PROJECT_ROOT / "artifacts" / "schematics")
-    parser.add_argument("--schema", type=Path, default=PROJECT_ROOT / "schemas" / "schematic-description.schema.json")
+    parser.add_argument(
+        "--schema", type=Path, default=PROJECT_ROOT / "schemas" / "schematic-description.schema.json"
+    )
     parser.add_argument("--report", type=Path)
     return parser.parse_args()
 

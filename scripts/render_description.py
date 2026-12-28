@@ -110,7 +110,10 @@ def render_markdown(data: dict[str, Any]) -> str:
             lines.append(f"- 证据：{evidence_text(fact['evidence'])}")
             lines.append("")
 
-    indexed_facts = [fact for fact in data["facts"] if fact["attributes"]]
+    indexed_facts = [
+        fact for fact in data["facts"]
+        if fact["confidence"] == "confirmed" and fact["attributes"]
+    ]
     if indexed_facts:
         lines.extend(["## 参数与信号索引", "", "| 分类 | 对象 | 参数 |", "| --- | --- | --- |"])
         for fact in indexed_facts:
@@ -123,6 +126,10 @@ def render_markdown(data: dict[str, Any]) -> str:
     if uncertain or data["needs_review"]:
         for fact in uncertain:
             lines.append(f"- `{fact['id']}`：{fact['statement']}（证据：{evidence_text(fact['evidence'])}）")
+            if fact["attributes"]:
+                lines.append(
+                    f"  - 待核参数（{fact['id']}，不可作确定规格）{attributes_text(fact['attributes'])}"
+                )
         for item in data["needs_review"]:
             lines.append(f"- `{item['id']}`：{item['question']}；原因：{item['reason']}")
     else:

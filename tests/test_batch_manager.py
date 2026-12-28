@@ -13,7 +13,7 @@ from scripts.manage_description_batch import (
     release_claim,
     select_products,
 )
-from scripts.pipeline_common import sha256_bytes, write_bytes_if_changed, write_json_if_changed
+from scripts.pipeline_common import canonical_json_bytes, sha256_bytes, write_bytes_if_changed, write_json_if_changed
 from scripts.publish_descriptions import publish_one
 
 
@@ -237,7 +237,6 @@ class BatchManagerTests(unittest.TestCase):
                 "product_id": current["product_id"],
                 "product_name": current["product_name"],
                 "product_input_sha256": current["input_sha256"],
-                "assets_sha256": "f" * 64,
                 "fetched_at": "2026-07-17T00:00:00+00:00",
                 "assets": [
                     {
@@ -254,6 +253,7 @@ class BatchManagerTests(unittest.TestCase):
                     }
                 ],
             }
+            asset_manifest["assets_sha256"] = sha256_bytes(canonical_json_bytes(asset_manifest["assets"]))
             write_json_if_changed(source.parent / "asset_manifest.json", asset_manifest)
             assignments = claim_next(
                 batch_path=batch_path,
